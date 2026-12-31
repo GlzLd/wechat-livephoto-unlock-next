@@ -403,8 +403,13 @@ class LivePhotoUnlockHook : XposedModule() {
         }
 
         // ----- 6. Android 17 跨进程 Parcelable 脱敏传递（防止 system_server BadParcelableException） -----
-        runCatching {
+        // 只对朋友圈/实况相关的 Parcelable（按 key 或类名判断）序列化为 byte[]，躲过 system_server
+        // 校验后在接收端用微信 classloader 还原；钱包/支付 key 一律不碰（曾致支付页崩溃，红线）。
+        // 微信内部热路径的 preloadProfiler/data 等也一律不碰。
+        try {
             val intentCls = android.content.Intent::class.java
+
+            // 6a. putParcelableArrayListExtra(String, ArrayList) —— 列表形态
             val putParcList = intentCls.getMethod(
                 "putParcelableArrayListExtra", String::class.java, java.util.ArrayList::class.java
             )
@@ -415,7 +420,7 @@ class LivePhotoUnlockHook : XposedModule() {
                     val list = chain.getArgs()[1] as? java.util.ArrayList<*>
                     val intent = chain.getThisObject() as? android.content.Intent
                     if (intent != null && list != null && list.isNotEmpty() &&
-                        list[0]?.javaClass?.name?.contains("SnsPublishLivePhotoItem") == true
+                        isLivePhotoExtra(key, list.firstOrNull()?.javaClass)
                     ) {
                         try {
                             val parcel = android.os.Parcel.obtain()
@@ -423,12 +428,40 @@ class LivePhotoUnlockHook : XposedModule() {
                             val bytes = parcel.marshall()
                             parcel.recycle()
                             intent.putExtra(PARCEL_BLOB_PREFIX + key, bytes)
+                            log(Log.INFO, TAG, "parcelable list sanitized: key=$key count=${list.size} bytes=${bytes.size}")
                             return@intercept intent
-                        } catch (_: Throwable) {}
+                        } catch (t: Throwable) {
+                            log(Log.WARN, TAG, "parcelable list sanitization failed, fallback normal", t)
+                        }
                     }
                     chain.proceed()
                 }
 
+            // 6b. putExtra(String, Parcelable) —— 单对象形态（sns_cmd_list 等朋友圈发表走这里）
+            val putParc = intentCls.getMethod("putExtra", String::class.java, android.os.Parcelable::class.java)
+            hook(putParc)
+                .setPriority(PRIORITY_HIGHEST)
+                .intercept { chain ->
+                    val key = chain.getArgs()[0] as? String ?: ""
+                    val value = chain.getArgs()[1]
+                    val intent = chain.getThisObject() as? android.content.Intent
+                    if (intent != null && value != null && isLivePhotoExtra(key, value.javaClass)) {
+                        try {
+                            val parcel = android.os.Parcel.obtain()
+                            parcel.writeParcelable(value as android.os.Parcelable, 0)
+                            val bytes = parcel.marshall()
+                            parcel.recycle()
+                            intent.putExtra(PARCEL_BLOB1_PREFIX + key, bytes)
+                            log(Log.INFO, TAG, "parcelable sanitized: key=$key bytes=${bytes.size}")
+                            return@intercept intent
+                        } catch (t: Throwable) {
+                            log(Log.WARN, TAG, "parcelable sanitization failed, fallback normal", t)
+                        }
+                    }
+                    chain.proceed()
+                }
+
+            // 6c. getParcelableArrayListExtra —— 列表还原
             val getParcList = intentCls.getMethod("getParcelableArrayListExtra", String::class.java)
             hook(getParcList)
                 .setPriority(PRIORITY_HIGHEST)
@@ -446,12 +479,138 @@ class LivePhotoUnlockHook : XposedModule() {
                                 val list = java.util.ArrayList<Any?>()
                                 parcel.readList(list, loader)
                                 parcel.recycle()
+                                log(Log.INFO, TAG, "parcelable list restored: key=$key count=${list.size}")
                                 return@intercept list
-                            } catch (_: Throwable) {}
+                            } catch (t: Throwable) {
+                                log(Log.WARN, TAG, "parcelable restore failed from blob", t)
+                            }
                         }
                     }
                     chain.proceed()
                 }
+
+            // 6d. getParcelableExtra —— 单对象还原
+            val getParc = intentCls.getMethod("getParcelableExtra", String::class.java)
+            hook(getParc)
+                .setPriority(PRIORITY_HIGHEST)
+                .intercept { chain ->
+                    val key = chain.getArgs()[0] as? String ?: ""
+                    val intent = chain.getThisObject() as? android.content.Intent
+                    val blobKey = PARCEL_BLOB1_PREFIX + key
+                    if (intent != null && intent.hasExtra(blobKey)) {
+                        val bytes = intent.getByteArrayExtra(blobKey)
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            try {
+                                val parcel = android.os.Parcel.obtain()
+                                parcel.unmarshall(bytes, 0, bytes.size)
+                                parcel.setDataPosition(0)
+                                @Suppress("DEPRECATION")
+                                val v: android.os.Parcelable? = parcel.readParcelable(loader)
+                                parcel.recycle()
+                                log(Log.INFO, TAG, "parcelable restored: key=$key")
+                                return@intercept v
+                            } catch (t: Throwable) {
+                                log(Log.WARN, TAG, "parcelable restore failed from blob", t)
+                            }
+                        }
+                    }
+                    chain.proceed()
+                }
+
+            // 6e. getParcelableArrayListExtra(String, Class) —— 列表还原（API 33+ 强类型重载）
+            runCatching {
+                val getParcListT = intentCls.getMethod(
+                    "getParcelableArrayListExtra", String::class.java, Class::class.java
+                )
+                hook(getParcListT)
+                    .setPriority(PRIORITY_HIGHEST)
+                    .intercept { chain ->
+                        val key = chain.getArgs()[0] as? String ?: ""
+                        val intent = chain.getThisObject() as? android.content.Intent
+                        val blobKey = PARCEL_BLOB_PREFIX + key
+                        if (intent != null && intent.hasExtra(blobKey)) {
+                            val bytes = intent.getByteArrayExtra(blobKey)
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                try {
+                                    val parcel = android.os.Parcel.obtain()
+                                    parcel.unmarshall(bytes, 0, bytes.size)
+                                    parcel.setDataPosition(0)
+                                    val list = java.util.ArrayList<Any?>()
+                                    parcel.readList(list, loader)
+                                    parcel.recycle()
+                                    return@intercept list
+                                } catch (t: Throwable) {
+                                    log(Log.WARN, TAG, "parcelable list restore (typed) failed", t)
+                                }
+                            }
+                        }
+                        chain.proceed()
+                    }
+            }.onFailure { log(Log.WARN, TAG, "typed list getter not present (pre-33)", it) }
+
+            // 6f. getParcelableExtra(String, Class) —— 单对象还原（API 33+ 强类型重载）
+            runCatching {
+                val getParcT = intentCls.getMethod(
+                    "getParcelableExtra", String::class.java, Class::class.java
+                )
+                hook(getParcT)
+                    .setPriority(PRIORITY_HIGHEST)
+                    .intercept { chain ->
+                        val key = chain.getArgs()[0] as? String ?: ""
+                        val intent = chain.getThisObject() as? android.content.Intent
+                        val blobKey = PARCEL_BLOB1_PREFIX + key
+                        if (intent != null && intent.hasExtra(blobKey)) {
+                            val bytes = intent.getByteArrayExtra(blobKey)
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                try {
+                                    val parcel = android.os.Parcel.obtain()
+                                    parcel.unmarshall(bytes, 0, bytes.size)
+                                    parcel.setDataPosition(0)
+                                    @Suppress("DEPRECATION")
+                                    val v: android.os.Parcelable? = parcel.readParcelable(loader)
+                                    parcel.recycle()
+                                    return@intercept v
+                                } catch (t: Throwable) {
+                                    log(Log.WARN, TAG, "parcelable restore (typed) failed", t)
+                                }
+                            }
+                        }
+                        chain.proceed()
+                    }
+            }.onFailure { log(Log.WARN, TAG, "typed single getter not present (pre-33)", it) }
+
+            log(Log.INFO, TAG, "Android 17 Intent parcelable sanitizer hooked")
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "parcelable sanitizer hook setup failed", t)
+        }
+
+        // ----- 阻断 Matrix 内存分析的裸 fork（主进程复制/内存膨胀的真正根因） -----
+        // libmatrix_mem_util.so 的 forkDump/forkAnalyze/forkDumpAndAnalyze 会 fork 当前进程做堆转储分析；
+        // ART 挂起符号缺失时裸 fork（"SuspendVM symbol not found, fork without suspend"），
+        // 子进程不 exec、继承死锁的锁 -> 卡死在 futex 的同名 com.tencent.mm 副本越积越多（每个 ~475MB）。
+        // 拦截这些静态 native 方法并返回 -1（无任务）：调用方按「>0 才 waitTask」跳过，不再产生 fork 副本。
+        try {
+            val mu = Class.forName("com.tencent.matrix.resource.MemoryUtil", false, loader)
+            var blocked = 0
+            for (name in arrayOf("forkDump", "forkAnalyze", "forkDumpAndAnalyze", "nativeForkAnalyzeV2")) {
+                val m = mu.declaredMethods.firstOrNull {
+                    it.name == name && it.returnType == Int::class.javaPrimitiveType
+                }
+                if (m != null) {
+                    hook(m).setPriority(PRIORITY_HIGHEST).intercept { _ ->
+                        log(Log.INFO, TAG, "matrix fork blocked: MemoryUtil.$name")
+                        -1
+                    }
+                    blocked++
+                }
+            }
+            if (blocked > 0) {
+                log(Log.INFO, TAG, "matrix fork guard installed ($blocked methods blocked)")
+            } else {
+                log(Log.WARN, TAG, "matrix fork guard: MemoryUtil fork methods not found (version changed?)")
+            }
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "matrix fork guard setup failed", t)
         }
 
         // ----- 7. 仅在配置尚未完成时监听 MMKV.initialize（不 hook 高频 mmkvWithID，也不主动重调 initialize） -----
@@ -478,7 +637,7 @@ class LivePhotoUnlockHook : XposedModule() {
 
         log(
             Log.INFO, TAG,
-            "ready v2.13.0: wrapper=${wpb?.name}, gate=${resolvedGate?.gateClass?.name}, " +
+            "ready v2.13.1: wrapper=${wpb?.name}, gate=${resolvedGate?.gateClass?.name}, " +
                 "remux=${resolvedRemux?.workerClass?.name}.${resolvedRemux?.chatMethod?.name}/${resolvedRemux?.snsMethod?.name}->${resolvedRemux?.resultName}, " +
                 pixelStatus
         )
@@ -1007,6 +1166,24 @@ class LivePhotoUnlockHook : XposedModule() {
         }
     }
 
+    /** 只对朋友圈/实况相关的 Parcelable 脱敏：按 key 或类名判断，避免误伤 preloadProfiler/data 等内部热路径 */
+    private fun isLivePhotoExtra(key: String, clazz: Class<*>?): Boolean {
+        // 钱包/支付相关一律不碰（曾致支付页崩溃，这是红线）
+        if (key.contains("wallet", ignoreCase = true) || key.contains("pay", ignoreCase = true)) return false
+        // 朋友圈发表链路里出现过的 key：sns_cmd_list / sns_temp_multi_pic_items / sns_gallery_thumb_location
+        // / KMulti_Pic_Item_List / key_select_multi_pic_item —— 一个都不能漏，漏了发表就断
+        if (key.contains("sns", ignoreCase = true) ||
+            key.contains("livephoto", ignoreCase = true) ||
+            key.contains("live_photo", ignoreCase = true) ||
+            key.contains("multi_pic", ignoreCase = true) ||
+            key.contains("multipic", ignoreCase = true)
+        ) return true
+        val n = clazz?.name ?: return false
+        return n.contains("plugin.sns") ||
+            n.contains("SnsPublishLivePhotoItem") ||
+            n.contains("LivePhoto", ignoreCase = true)
+    }
+
     private fun isMainProcess(): Boolean {
         return try {
             val activityThread = Class.forName("android.app.ActivityThread")
@@ -1071,6 +1248,9 @@ class LivePhotoUnlockHook : XposedModule() {
         private val PROJECTION = arrayOf("_id", "_data")
         private const val VAL_BASE64_ONE = "MQ=="
         private const val PARCEL_BLOB_PREFIX = "__lp_blob_"
+
+        /** 单对象 Parcelable 脱敏的前缀 key */
+        private const val PARCEL_BLOB1_PREFIX = "__lp_blob1_"
 
         private fun exptJson(exptId: Int, key: String): String =
             "{\"ExptId\":$exptId,\"GroupId\":0,\"ExptSequence\":1,\"Priority\":1,\"NeedReport\":0," +
